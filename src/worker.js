@@ -43,14 +43,65 @@ async function getTrends(env, region){
   await env.KV.put(cacheKey, JSON.stringify(snap));
   const hour = new Date(snap.at).toISOString().slice(0,13);
   await env.KV.put(`snap:${meta[0]}:${hour}`, JSON.stringify(snap), {expirationTtl: 8*86400});
+  try{ await archiveSnap(env,snap); }catch(e){}
   return snap;
+}
+
+async function archiveSnap(env, snap){
+  if(!env.DB) return;
+  const hour=new Date(snap.at).toISOString().slice(0,13);
+  const day=hour.slice(0,10);
+  const stmts=[env.DB.prepare("INSERT OR REPLACE INTO snapshots(region,hour,at,trends) VALUES(?,?,?,?)").bind(snap.region,hour,snap.at,JSON.stringify(snap.trends))];
+  for(const t of snap.trends){
+    const tl=t.name.toLowerCase();
+    stmts.push(env.DB.prepare(`INSERT INTO topic_index(topic_lower,region,topic,category,first_seen,last_seen,peak_count,peak_rank,appearances) VALUES(?,?,?,?,?,?,?,?,1)
+      ON CONFLICT(topic_lower,region) DO UPDATE SET topic=excluded.topic,category=excluded.category,last_seen=MAX(last_seen,excluded.last_seen),first_seen=MIN(first_seen,excluded.first_seen),peak_count=MAX(COALESCE(peak_count,0),COALESCE(excluded.peak_count,0)),peak_rank=MIN(COALESCE(peak_rank,999),excluded.peak_rank),appearances=appearances+1`)
+      .bind(tl,snap.region,t.name,t.cat,snap.at,snap.at,t.count,t.rank));
+    stmts.push(env.DB.prepare(`INSERT INTO daily_rollups(region,day,topic_lower,topic,category,best_rank,peak_count,hours) VALUES(?,?,?,?,?,?,?,1)
+      ON CONFLICT(region,day,topic_lower) DO UPDATE SET topic=excluded.topic,best_rank=MIN(best_rank,excluded.best_rank),peak_count=MAX(COALESCE(peak_count,0),COALESCE(excluded.peak_count,0)),hours=hours+1`)
+      .bind(snap.region,day,tl,t.name,t.cat,t.rank,t.count));
+  }
+  await env.DB.batch(stmts);
+}
+async function backfill(env){
+  if(!env.DB) return 0;
+  if(await env.KV.get("backfilled:v1")) return 0;
+  let cursor, n=0;
+  do{
+    const list=await env.KV.list({prefix:"snap:",cursor});
+    for(const k of list.keys){ const snap=await env.KV.get(k.name,"json"); if(snap&&snap.trends){ await archiveSnap(env,snap); n++; } }
+    cursor=list.list_complete?undefined:list.cursor;
+  }while(cursor);
+  await env.KV.put("backfilled:v1",String(Date.now()));
+  return n;
+}
+async function trendsAt(env, region, atMs){
+  if(env.DB){
+    const row=await env.DB.prepare("SELECT at,trends FROM snapshots WHERE region=? AND at<=? ORDER BY at DESC LIMIT 1").bind(region,atMs).first();
+    if(row) return {region,at:row.at,trends:JSON.parse(row.trends)};
+  }
+  const hour=new Date(atMs).toISOString().slice(0,13);
+  const snap=await env.KV.get(`snap:${region}:${hour}`,"json");
+  return snap||{region,at:null,trends:[],note:"no snapshot at or before requested time"};
+}
+async function topicHistory(env, name, region){
+  try{ await backfill(env); }catch(e){}
+  const tl=name.toLowerCase(); let index=[],points=[];
+  if(env.DB){
+    const q=region?env.DB.prepare("SELECT * FROM topic_index WHERE topic_lower=? AND region=?").bind(tl,region)
+                  :env.DB.prepare("SELECT * FROM topic_index WHERE topic_lower=? ORDER BY peak_count DESC").bind(tl);
+    index=(await q.all()).results||[];
+    const rows=(await env.DB.prepare("SELECT region,at,trends FROM snapshots WHERE at>=? ORDER BY at ASC LIMIT 500").bind(Date.now()-30*86400*1000).all()).results||[];
+    for(const r of rows){ if(region&&r.region!==region) continue;
+      const t=JSON.parse(r.trends).find(x=>x.name.toLowerCase()===tl);
+      if(t) points.push({region:r.region,at:r.at,rank:t.rank,count:t.count}); }
+  }
+  return {topic:name,index,points:points.slice(-200)};
 }
 async function sliceTrends(env, region, slice){
   if(slice==="now") return getTrends(env, region);
   const hours = {"1h":1,"6h":6,"24h":24}[slice]||0;
-  const target = new Date(Date.now()-hours*3600*1000).toISOString().slice(0,13);
-  const snap = await env.KV.get(`snap:${region}:${target}`,"json");
-  return snap || {region, at:null, trends:[], note:"snapshot not yet accumulated for this slice"};
+  return trendsAt(env, region, Date.now()-hours*3600*1000);
 }
 async function searchAll(env, q){
   const needle=q.toLowerCase(); const hits=[];
@@ -72,9 +123,15 @@ async function topicCurve(env, region, name){
   }
   return points.sort((a,b)=>a.at-b.at);
 }
-const json=(o,s=200)=>new Response(JSON.stringify(o),{status:s,headers:{"Content-Type":"application/json","Cache-Control":"public,max-age=60"}});
+const CORS={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":"GET,POST,OPTIONS","Access-Control-Allow-Headers":"Content-Type,Mcp-Session-Id,MCP-Protocol-Version","Access-Control-Expose-Headers":"Mcp-Session-Id"};
+const json=(o,s=200,extra={})=>new Response(JSON.stringify(o),{status:s,headers:{"Content-Type":"application/json","Cache-Control":"public,max-age=60",...CORS,...extra}});
+const RL=new Map();
+function rateLimited(req){ const ip=req.headers.get("cf-connecting-ip")||"local"; const now=Date.now();
+  const e=RL.get(ip); if(!e||now-e[0]>60000){RL.set(ip,[now,1]);return false;}
+  e[1]++; return e[1]>120; }
 export default {
   async scheduled(event, env){
+    try{ await backfill(env); }catch(e){}
     for(const [id] of REGIONS){ try{ await getTrends(env,id); }catch(e){} }
   },
   async fetch(req, env){
@@ -101,17 +158,104 @@ export default {
       }
       if(p==="/api/search") return json({q:url.searchParams.get("q")||"",hits:await searchAll(env,url.searchParams.get("q")||"")});
       if(p==="/api/topic") return json({region:url.searchParams.get("region")||"global",name:url.searchParams.get("name")||"",points:await topicCurve(env,url.searchParams.get("region")||"global",url.searchParams.get("name")||"")});
+
+      if(req.method==="OPTIONS") return new Response(null,{status:204,headers:CORS});
+      if((p.startsWith("/api/v1/")||p==="/mcp") && rateLimited(req)) return json({error:"rate limit: 120 req/min"},429);
+      if(p==="/api/v1/regions") return json({regions:REGIONS.map(r=>({id:r[0],label:r[1]})),categories:CATS.map(c=>({id:c[0],label:c[1]})).concat([{id:"other",label:"✦ Other"}])});
+      if(p==="/api/v1/trends"){
+        const region=url.searchParams.get("region")||"global";
+        const cat=url.searchParams.get("category")||"all";
+        const at=url.searchParams.get("at");
+        let snap;
+        if(at){ const ms=/^\d+$/.test(at)?+at:Date.parse(at); if(!ms) return json({error:"at must be epoch ms or ISO timestamp"},400);
+          snap=await trendsAt(env,region,ms); }
+        else snap=await getTrends(env,region);
+        const trends=cat==="all"?snap.trends:snap.trends.filter(t=>t.cat===cat);
+        return json({region,category:cat,at:snap.at,trends});
+      }
+      if(p.startsWith("/api/v1/topics/")&&p.endsWith("/history")){
+        const name=decodeURIComponent(p.slice("/api/v1/topics/".length,-"/history".length));
+        return json(await topicHistory(env,name,url.searchParams.get("region")||null));
+      }
+      if(p==="/api/v1/search"){
+        const q=url.searchParams.get("q")||""; if(!q) return json({error:"q required"},400);
+        let index=[];
+        if(env.DB) index=(await env.DB.prepare("SELECT * FROM topic_index WHERE topic_lower LIKE ? ORDER BY last_seen DESC LIMIT 50").bind("%"+q.toLowerCase()+"%").all()).results||[];
+        return json({q,hits:await searchAll(env,q),index});
+      }
+      if(p==="/api/v1/stats"){
+        try{ await backfill(env); }catch(e){}
+        let stats={};
+        if(env.DB){ const r=await env.DB.prepare("SELECT (SELECT COUNT(*) FROM snapshots) snaps,(SELECT COUNT(*) FROM topic_index) topics,(SELECT MIN(at) FROM snapshots) first_at,(SELECT MAX(at) FROM snapshots) last_at").first(); stats=r||{}; }
+        return json({app:"openx",regions:REGIONS.length,...stats});
+      }
+      if(p==="/api"||p==="/api/docs") return new Response(APIDOCS,{headers:{"Content-Type":"text/html;charset=utf-8","Cache-Control":"public,max-age=300",...CORS}});
+      if(p==="/mcp") return mcp(req,env);
       if(p==="/og.png") return new Response(OG_PNG,{headers:{"Content-Type":"image/png","Cache-Control":"public,max-age=86400"}});
       if(p==="/health") return json({ok:true,app:"openx"});
       return new Response(HTML,{headers:{"Content-Type":"text/html;charset=utf-8","Cache-Control":"public,max-age=300"}});
     }catch(e){ return json({error:String(e.message||e)},502); }
   }
 };
+
+const MCP_TOOLS=[
+ {name:"get_trending",description:"Get X trending topics for a region, optionally by category and at a past time (epoch ms or ISO). OpenX is the historical record of what the world is talking about.",inputSchema:{type:"object",properties:{region:{type:"string",description:"region id e.g. global, united-states, japan, canada"},category:{type:"string",description:"sports|politics|tech|crypto|entertainment|holiday|other|all"},at:{type:"string",description:"optional past time: epoch ms or ISO timestamp"}}}},
+ {name:"search_topics",description:"Search hot topics across all regions, current hits plus historical index (first/last seen, peak).",inputSchema:{type:"object",properties:{query:{type:"string"}},required:["query"]}},
+ {name:"topic_history",description:"History of one topic: first-seen, last-seen, peak count/rank per region, and time-series points.",inputSchema:{type:"object",properties:{topic:{type:"string"},region:{type:"string"}},required:["topic"]}},
+ {name:"list_regions",description:"List regions and categories OpenX covers.",inputSchema:{type:"object",properties:{}}},
+];
+async function mcpCall(env,name,args={}){
+  if(name==="list_regions") return {regions:REGIONS.map(r=>r[0]),categories:CATS.map(c=>c[0]).concat(["other"])};
+  if(name==="get_trending"){ const region=args.region||"global"; const cat=args.category||"all";
+    let snap; if(args.at){ const ms=/^\d+$/.test(String(args.at))?+args.at:Date.parse(args.at); snap=await trendsAt(env,region,ms); }
+    else snap=await getTrends(env,region);
+    return {region,category:cat,at:snap.at,trends:cat==="all"?snap.trends:snap.trends.filter(t=>t.cat===cat)}; }
+  if(name==="search_topics"){ const q=args.query||""; let index=[];
+    if(env.DB) index=(await env.DB.prepare("SELECT * FROM topic_index WHERE topic_lower LIKE ? ORDER BY last_seen DESC LIMIT 50").bind("%"+q.toLowerCase()+"%").all()).results||[];
+    return {q,hits:await searchAll(env,q),index}; }
+  if(name==="topic_history") return topicHistory(env,args.topic||"",args.region||null);
+  throw new Error("unknown tool "+name);
+}
+async function mcp(req,env){
+  if(req.method==="GET") return json({name:"openx",transport:"streamable-http",tools:MCP_TOOLS.map(t=>t.name),docs:"https://openx.gowithin.workers.dev/api"});
+  if(req.method!=="POST") return json({error:"POST JSON-RPC to /mcp"},405);
+  let msg; try{ msg=await req.json(); }catch(e){ return json({jsonrpc:"2.0",id:null,error:{code:-32700,message:"parse error"}},400); }
+  const reply=(result)=>json({jsonrpc:"2.0",id:msg.id??null,result});
+  const fail=(code,message)=>json({jsonrpc:"2.0",id:msg.id??null,error:{code,message}});
+  try{
+    if(msg.method==="initialize") return reply({protocolVersion:(msg.params&&msg.params.protocolVersion)||"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"openx",version:"1.0.0",description:"OpenX — historical record of X hotspots, happening and happened"}});
+    if(msg.method&&msg.method.startsWith("notifications/")) return new Response(null,{status:202,headers:CORS});
+    if(msg.method==="ping") return reply({});
+    if(msg.method==="tools/list") return reply({tools:MCP_TOOLS});
+    if(msg.method==="tools/call"){ const out=await mcpCall(env,msg.params.name,msg.params.arguments||{});
+      return reply({content:[{type:"text",text:JSON.stringify(out)}],structuredContent:out}); }
+    return fail(-32601,"method not found: "+msg.method);
+  }catch(e){ return fail(-32603,String(e.message||e)); }
+}
+const APIDOCS=`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenX API & MCP — the historical record of what the world is talking about</title>
+<meta name="description" content="Free public API and MCP server for X trending topics by region and time — happening and happened.">
+<style>body{margin:0;background:#0b0e14;color:#eef2f8;font:16px/1.55 -apple-system,system-ui,sans-serif}main{max-width:820px;margin:0 auto;padding:28px 18px 60px}h1 b{color:#2dd4bf}code,pre{background:#151a24;border:1px solid #263042;border-radius:10px}code{padding:2px 7px}pre{padding:14px;overflow-x:auto}a{color:#2dd4bf}.muted{color:#93a1b5}</style></head><body><main>
+<h1>Open<b>X</b> API &amp; MCP</h1>
+<p>OpenX is the <b>historical record of what the world is talking about</b> — X hotspots by region and category, happening now and happened before. Snapshots every 15 minutes, archived long-term. Free, no key, CORS open, 120 req/min.</p>
+<h2>REST API</h2>
+<pre>GET /api/v1/regions
+GET /api/v1/trends?region=japan&amp;category=sports
+GET /api/v1/trends?region=united-states&amp;at=2026-12-24T14:00:00Z
+GET /api/v1/search?q=christmas
+GET /api/v1/topics/Christmas/history
+GET /api/v1/stats</pre>
+<p class="muted">Try: <a href="/api/v1/trends?region=global">/api/v1/trends?region=global</a> · <a href="/api/v1/search?q=christmas">/api/v1/search?q=christmas</a> · <a href="/api/v1/stats">/api/v1/stats</a></p>
+<h2>MCP server (for AI agents)</h2>
+<p>Streamable HTTP MCP at <code>https://openx.gowithin.workers.dev/mcp</code> — tools: <code>get_trending</code>, <code>search_topics</code>, <code>topic_history</code>, <code>list_regions</code>.</p>
+<pre>{"mcpServers":{"openx":{"url":"https://openx.gowithin.workers.dev/mcp"}}}</pre>
+<p class="muted">Dawn Studio · <a href="/">← OpenX globe</a></p>
+</main></body></html>`;
 let OG_PNG; try{ OG_PNG = Uint8Array.from(atob("__OG_B64__"),c=>c.charCodeAt(0)); }catch(e){ OG_PNG = new Uint8Array(); }
 const HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>OpenX — X Trending Topics by Region & Time</title>
-<meta name="description" content="Categorized X (Twitter) trending topics by region and time slice, with hot-topic search X itself doesn't give you.">
+<title>OpenX — Historical Record of X Hot Topics by Region & Time</title>
+<meta name="description" content="OpenX is the historical record of what the world is talking about: X hotspots by region and time, happening and happened. Free API and MCP for developers and AI agents.">
 <meta property="og:title" content="OpenX — X Trending Topics by Region & Time">
 <meta property="og:description" content="Categorized hot topics, every region, every time slice, searchable.">
 <meta property="og:type" content="website"><meta property="og:url" content="https://openx.gowithin.workers.dev/">
@@ -153,7 +297,7 @@ li{display:flex;align-items:center;gap:12px;background:var(--surface);border:1px
 footer{color:var(--muted);font-size:12px;padding:0 16px 28px;max-width:860px;margin:0 auto}
 @media(max-width:480px){.cat{display:none}h1{font-size:23px}}
 </style></head><body>
-<header><h1>Open<b>X</b></h1><div class="sub">X hot topics · by region · by time · searchable</div>
+<header><h1>Open<b>X</b></h1><div class="sub">The historical record of what the world is talking about — happening &amp; happened · <a href="/api" style="color:var(--accent)">API &amp; MCP</a></div>
 <div class="search"><input id="q" type="search" placeholder="🔎 Search hot topics across regions…" autocomplete="off"></div>
 <nav class="row" id="regions" aria-label="Region"></nav>
 <nav class="row" id="cats" aria-label="Category"></nav>
@@ -162,7 +306,7 @@ footer{color:var(--muted);font-size:12px;padding:0 16px 28px;max-width:860px;mar
 <div class="globeHint">🌍 Drag to spin · tap a glowing hotspot</div>
 <div class="timeRow"><span>🕐</span><input id="timeSlider" type="range" min="0" max="3" step="1" value="0" aria-label="Time slice"><b id="timeLabel">Now</b></div></section>
 <main><div class="meta" id="meta"></div><div id="detail"></div><ol id="list"></ol><div class="empty" id="empty" hidden></div></main>
-<footer>Data: public trends snapshots, refreshed every 15 min · Dawn Studio · HK/TW not covered by source yet</footer>
+<footer>Snapshots every 15 min, archived long-term · <a href="/api" style="color:var(--accent)">API &amp; MCP</a> · Dawn Studio · HK/TW not covered by source yet</footer>
 <script>
 const S={r:"global",c:"all",t:"now",q:"",topic:""};
 const $=id=>document.getElementById(id);

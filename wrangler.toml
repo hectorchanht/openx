@@ -7,3 +7,7 @@ crons = ["*/15 * * * *"]
 [[kv_namespaces]]
 binding = "KV"
 id = "85f74e38b3d54a8a9f9bcd026cf3ec5a"
+[[d1_databases]]
+binding = "DB"
+database_name = "openx-history"
+database_id = "142fc173-5a0d-4a1d-b715-cdb3e696b440"

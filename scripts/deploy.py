@@ -17,7 +17,7 @@ def req(method,path,body=None,ctype=None):
         raise RuntimeError(f"HTTP {e.code} {method} {path}: {e.read()[:800]!r}")
 boundary="----openx"+uuid.uuid4().hex
 meta={"main_module":"worker.js","compatibility_date":"2026-12-01",
- "bindings":[{"type":"kv_namespace","name":"KV","namespace_id":"85f74e38b3d54a8a9f9bcd026cf3ec5a"}]}
+ "bindings":[{"type":"kv_namespace","name":"KV","namespace_id":"85f74e38b3d54a8a9f9bcd026cf3ec5a"},{"type":"d1","name":"DB","id":"142fc173-5a0d-4a1d-b715-cdb3e696b440"}]}
 parts=[]
 parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/json\r\n\r\n{json.dumps(meta)}\r\n')
 parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="worker.js"; filename="worker.js"\r\nContent-Type: application/javascript+module\r\n\r\n{src}\r\n')
