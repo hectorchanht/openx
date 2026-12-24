@@ -1,0 +1,9 @@
+name = "openx"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+[triggers]
+crons = ["*/15 * * * *"]
+[[kv_namespaces]]
+binding = "KV"
+id = "85f74e38b3d54a8a9f9bcd026cf3ec5a"
